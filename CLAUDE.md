@@ -27,7 +27,7 @@ Cliente RDP ligero para macOS. La app (`src/`) es un lanzador/gestor; la conexi�
 
 ## Parche sobre IronRDP
 - Redimensionado con EGFX: se da por completado al llegar ResetGraphics con el nuevo tamaño (antes: timeout + reconexión).
-- Portapapeles de texto macOS: `ironrdp-viewer/src/mac_clipboard.rs` (sondeo de changeCount, texto UTF-16). Sin imágenes ni archivos aún.
+- Portapapeles de texto macOS: `ironrdp-viewer/src/mac_clipboard.rs` (sondeo de changeCount). Texto UTF-16 y archivos/carpetas (FileGroupDescriptorW + FileContents; Windows→Mac se descarga al copiar a $TMPDIR/rdOO-portapapeles, tope 2 GB). Sin imágenes aún.
 - `RDOO_CMD_AS_CTRL`: Cmd se envía como Ctrl (rdOO lo activa salvo `cmd_is_windows`).
 - `RDOO_TITLE` (título de ventana), `RDOO_LOGICAL_SIZE` (tamaño inicial en puntos), log `rdOO: sending resize request`.
 
@@ -36,7 +36,7 @@ Cliente RDP ligero para macOS. La app (`src/`) es un lanzador/gestor; la conexi�
 - Redirección de carpetas/impresoras de ironrdp-viewer solo en Windows.
 
 ## Ideas pendientes
-- Portapapeles de imágenes/archivos, multimonitor, ajuste fino del teclado español, icono propio para la ventana del visor.
+- Portapapeles de imágenes, multimonitor, ajuste fino del teclado español, icono propio para la ventana del visor.
 
 ## Abrir al iniciar sesión
 - `src/inicio.rs` (idéntico en fileOO, langOO y rdOO): `SMAppService.mainAppService` (macOS 13+; en 11-12 la opción se oculta). El estado se lee de macOS, no de la config. Casilla «Abrir al iniciar sesión» en Ajustes › General.

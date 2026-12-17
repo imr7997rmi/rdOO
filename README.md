@@ -13,7 +13,7 @@ Cliente RDP ultraligero para macOS, en Rust.
 - Icono de la app: `assets/icon.png` (el `.icns` se genera en `scripts/bundle.sh`).
 - Lista en **iCloud Drive** (`iCloud Drive/rdOO/hosts.toml`), sincronizada entre Macs y recargada automáticamente al cambiar.
 - Contraseñas en el **Llavero de macOS** (servicio `rdOO`), nunca en iCloud ni en el archivo.
-- **Portapapeles de texto** compartido Mac ⇄ Windows, y **Cmd actúa como Ctrl** en el remoto (Cmd+C/V/X/Z/A como en el Mac).
+- **Portapapeles** compartido Mac ⇄ Windows: texto, y archivos y carpetas (Cmd+C / Cmd+V entre Finder y el Explorador), y **Cmd actúa como Ctrl** en el remoto (Cmd+C/V/X/Z/A como en el Mac).
 - Motor RDP: [`ironrdp-viewer`](https://github.com/Devolutions/IronRDP) (IronRDP, MIT/Apache-2.0) con H.264/AVC444 vía OpenH264, NLA/CredSSP, portapapeles y audio.
 
 ## Estructura

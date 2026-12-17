@@ -214,6 +214,715 @@ index c992a16..023dfdb 100644
  #[cfg(windows)]
  pub mod drives;
  mod keymap;
+diff --git a/crates/ironrdp-viewer/src/mac_clipboard.rs b/crates/ironrdp-viewer/src/mac_clipboard.rs
+new file mode 100644
+index 0000000..9262d58
+--- /dev/null
++++ b/crates/ironrdp-viewer/src/mac_clipboard.rs
+@@ -0,0 +1,703 @@
++//! rdOO: portapapeles entre macOS (NSPasteboard) y el servidor RDP (CLIPRDR).
++//!
++//! Texto:
++//! - Mac → remoto: se vigila `changeCount` y se anuncia `CF_UNICODETEXT`; el texto se lee
++//!   cuando el servidor lo pide.
++//! - Remoto → Mac: se pide en el acto y se escribe en el portapapeles del Mac.
++//!
++//! Archivos y carpetas (Cmd+C / Cmd+V entre Finder y el Explorador):
++//! - Mac → remoto: si el portapapeles tiene archivos se envía la lista (FileGroupDescriptorW,
++//!   con subcarpetas) y el contenido se lee del disco a trozos cuando Windows lo pide.
++//! - Remoto → Mac: se descarga la lista y los archivos a una carpeta temporal y, al terminar,
++//!   se ponen en el portapapeles del Mac (listos para pegar en Finder).
++
++use core::time::Duration;
++use std::collections::HashMap;
++use std::fs::File;
++use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
++use std::path::{Path, PathBuf};
++use std::sync::mpsc::{self, RecvTimeoutError, Sender};
++use std::thread::JoinHandle;
++use std::time::{Instant, SystemTime, UNIX_EPOCH};
++
++use ironrdp::cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy, CliprdrBackend, CliprdrBackendFactory};
++use ironrdp::cliprdr::pdu::{
++    ClipboardFileAttributes, ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags,
++    FileContentsFlags, FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataRequest,
++    FormatDataResponse, LockDataId,
++};
++use ironrdp::core::{IntoOwned as _, impl_as_any};
++use objc2::rc::{Retained, autoreleasepool};
++use objc2::runtime::AnyObject;
++use objc2::{class, msg_send};
++use objc2_foundation::NSString;
++use tracing::{debug, info, warn};
++
++const POLL: Duration = Duration::from_millis(300);
++const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
++/// Trozo pedido en cada FileContentsRequest al descargar de Windows.
++const CHUNK: u32 = 1024 * 1024;
++/// Tope de descarga automática de Windows al Mac (se descarga al copiar, no al pegar).
++const MAX_DESCARGA: u64 = 2 * 1024 * 1024 * 1024;
++/// Tope de elementos al enviar carpetas del Mac.
++const MAX_ELEMENTOS: usize = 20_000;
++
++#[derive(Debug)]
++enum Cmd {
++    Ready,
++    Caps(bool),
++    RemoteCopy { text: bool, files: Option<ClipboardFormatId> },
++    RemoteData(Option<Vec<u8>>),
++    RemoteFileList(Vec<FileDescriptor>, Option<u32>),
++    FileRequest(FileContentsRequest),
++    FileResponse { stream: u32, data: Option<Vec<u8>> },
++    Lock(u32),
++    Unlock(u32),
++    RenderLocal(ClipboardFormatId),
++    Reset,
++    Shutdown,
++}
++
++// --- NSPasteboard -----------------------------------------------------------------------
++
++fn pasteboard() -> Option<Retained<AnyObject>> {
++    // SAFETY: +[NSPasteboard generalPasteboard] devuelve el portapapeles general.
++    unsafe { msg_send![class!(NSPasteboard), generalPasteboard] }
++}
++
++fn ns(s: &str) -> Retained<NSString> {
++    NSString::from_str(s)
++}
++
++fn change_count() -> isize {
++    autoreleasepool(|_| match pasteboard() {
++        // SAFETY: -[NSPasteboard changeCount] -> NSInteger.
++        Some(pb) => unsafe { msg_send![&*pb, changeCount] },
++        None => -1,
++    })
++}
++
++fn read_text() -> Option<String> {
++    autoreleasepool(|_| {
++        let pb = pasteboard()?;
++        let ty = ns("public.utf8-plain-text");
++        // SAFETY: -[NSPasteboard stringForType:] -> NSString * (puede ser nil).
++        let s: Option<Retained<NSString>> = unsafe { msg_send![&*pb, stringForType: &*ty] };
++        s.map(|s| s.to_string())
++    })
++}
++
++fn write_text(text: &str) -> bool {
++    autoreleasepool(|_| {
++        let Some(pb) = pasteboard() else { return false };
++        let ty = ns("public.utf8-plain-text");
++        let value = ns(text);
++        // SAFETY: -[NSPasteboard clearContents] -> NSInteger; -[setString:forType:] -> BOOL.
++        unsafe {
++            let _: isize = msg_send![&*pb, clearContents];
++            msg_send![&*pb, setString: &*value, forType: &*ty]
++        }
++    })
++}
++
++/// Rutas de los archivos copiados en Finder (vacío si no hay archivos).
++fn read_files() -> Vec<PathBuf> {
++    autoreleasepool(|_| {
++        let Some(pb) = pasteboard() else { return Vec::new() };
++        let ty = ns("public.file-url");
++        let mut out = Vec::new();
++        // SAFETY: -[NSPasteboard pasteboardItems] -> NSArray<NSPasteboardItem *> * (puede ser nil);
++        // -[NSArray count/objectAtIndex:]; -[NSPasteboardItem stringForType:];
++        // +[NSURL URLWithString:]; -[NSURL path]. Todos con tipos estándar.
++        unsafe {
++            let items: Option<Retained<AnyObject>> = msg_send![&*pb, pasteboardItems];
++            let Some(items) = items else { return out };
++            let n: usize = msg_send![&*items, count];
++            for i in 0..n {
++                let item: Retained<AnyObject> = msg_send![&*items, objectAtIndex: i];
++                let s: Option<Retained<NSString>> = msg_send![&*item, stringForType: &*ty];
++                let Some(s) = s else { continue };
++                let url: Option<Retained<AnyObject>> = msg_send![class!(NSURL), URLWithString: &*s];
++                let Some(url) = url else { continue };
++                let path: Option<Retained<NSString>> = msg_send![&*url, path];
++                if let Some(p) = path {
++                    out.push(PathBuf::from(p.to_string()));
++                }
++            }
++        }
++        out
++    })
++}
++
++fn write_files(paths: &[PathBuf]) -> bool {
++    autoreleasepool(|_| {
++        let Some(pb) = pasteboard() else { return false };
++        // SAFETY: +[NSMutableArray array]; +[NSURL fileURLWithPath:]; -[addObject:];
++        // -[NSPasteboard clearContents/writeObjects:]. Tipos estándar.
++        unsafe {
++            let arr: Retained<AnyObject> = msg_send![class!(NSMutableArray), array];
++            for p in paths {
++                let s = ns(&p.to_string_lossy());
++                let url: Retained<AnyObject> = msg_send![class!(NSURL), fileURLWithPath: &*s];
++                let _: () = msg_send![&*arr, addObject: &*url];
++            }
++            let _: isize = msg_send![&*pb, clearContents];
++            msg_send![&*pb, writeObjects: &*arr]
++        }
++    })
++}
++
++fn notificar(texto: &str) {
++    let script = format!("display notification \"{}\" with title \"rdOO\"", texto.replace('"', "'"));
++    let _ = std::process::Command::new("/usr/bin/osascript").arg("-e").arg(script).spawn();
++}
++
++// --- Archivos del Mac → Windows -------------------------------------------------------------
++
++#[derive(Clone)]
++struct Local {
++    path: PathBuf,
++    dir: bool,
++}
++
++fn filetime(meta: &std::fs::Metadata) -> Option<u64> {
++    let secs = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
++    Some((secs + 11_644_473_600) * 10_000_000)
++}
++
++fn descriptor(name: &str, rel: Option<&str>, meta: &std::fs::Metadata) -> Option<FileDescriptor> {
++    // cFileName (relativo + "\" + nombre) tiene 260 unidades UTF-16 con el nulo final.
++    let largo = rel.map(|r| r.encode_utf16().count() + 1).unwrap_or(0) + name.encode_utf16().count();
++    if largo >= 260 {
++        warn!(name, "Nombre demasiado largo para el portapapeles de Windows; se omite");
++        return None;
++    }
++    let dir = meta.is_dir();
++    let mut d = FileDescriptor::new(name)
++        .with_attributes(if dir { ClipboardFileAttributes::DIRECTORY } else { ClipboardFileAttributes::ARCHIVE })
++        .with_file_size(if dir { 0 } else { meta.len() });
++    if let Some(t) = filetime(meta) {
++        d = d.with_last_write_time(t);
++    }
++    if let Some(r) = rel {
++        d = d.with_relative_path(r);
++    }
++    Some(d)
++}
++
++fn recorrer(dir: &Path, rel: &str, out: &mut Vec<(Local, FileDescriptor)>) {
++    let Ok(rd) = std::fs::read_dir(dir) else { return };
++    let mut hijos: Vec<_> = rd.flatten().collect();
++    hijos.sort_by_key(|e| e.file_name());
++    for e in hijos {
++        if out.len() >= MAX_ELEMENTOS {
++            return;
++        }
++        let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
++        if meta.file_type().is_symlink() {
++            continue;
++        }
++        let name = e.file_name().to_string_lossy().into_owned();
++        if name == ".DS_Store" {
++            continue;
++        }
++        let Some(d) = descriptor(&name, Some(rel), &meta) else { continue };
++        let dir_hijo = meta.is_dir();
++        out.push((Local { path: e.path(), dir: dir_hijo }, d));
++        if dir_hijo {
++            recorrer(&e.path(), &format!("{rel}\\{name}"), out);
++        }
++    }
++}
++
++fn listar(rutas: &[PathBuf]) -> Vec<(Local, FileDescriptor)> {
++    let mut out = Vec::new();
++    for p in rutas {
++        let Ok(meta) = std::fs::symlink_metadata(p) else { continue };
++        let meta = if meta.file_type().is_symlink() {
++            match std::fs::metadata(p) {
++                Ok(m) => m,
++                Err(_) => continue,
++            }
++        } else {
++            meta
++        };
++        let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
++        let Some(d) = descriptor(&name, None, &meta) else { continue };
++        out.push((Local { path: p.clone(), dir: meta.is_dir() }, d));
++        if meta.is_dir() {
++            recorrer(p, &name, &mut out);
++        }
++    }
++    out
++}
++
++fn servir(lista: &[Local], req: &FileContentsRequest) -> FileContentsResponse<'static> {
++    let error = || FileContentsResponse::new_error(req.stream_id);
++    let Some(entrada) = usize::try_from(req.index).ok().and_then(|i| lista.get(i)) else {
++        return error();
++    };
++    if req.flags.contains(FileContentsFlags::SIZE) {
++        let tam = if entrada.dir { 0 } else { std::fs::metadata(&entrada.path).map(|m| m.len()).unwrap_or(0) };
++        return FileContentsResponse::new_size_response(req.stream_id, tam);
++    }
++    if entrada.dir {
++        return FileContentsResponse::new_data_response(req.stream_id, Vec::new());
++    }
++    let leer = || -> std::io::Result<Vec<u8>> {
++        let mut f = File::open(&entrada.path)?;
++        f.seek(SeekFrom::Start(req.position))?;
++        let mut buf = Vec::with_capacity(req.requested_size as usize);
++        f.take(u64::from(req.requested_size)).read_to_end(&mut buf)?;
++        Ok(buf)
++    };
++    match leer() {
++        Ok(buf) => FileContentsResponse::new_data_response(req.stream_id, buf),
++        Err(e) => {
++            warn!(error = %e, "No se pudo leer el archivo pedido por Windows");
++            error()
++        }
++    }
++}
++
++// --- Archivos de Windows → Mac ------------------------------------------------------------
++
++struct Descarga {
++    carpeta: PathBuf,
++    archivos: Vec<FileDescriptor>,
++    clip: Option<u32>,
++    idx: usize,
++    pos: u64,
++    tam: Option<u64>,
++    abierto: Option<File>,
++    stream: u32,
++    pidiendo_tam: bool,
++    inicio: Instant,
++}
++
++impl Descarga {
++    fn ruta(&self, f: &FileDescriptor) -> PathBuf {
++        let mut p = self.carpeta.clone();
++        if let Some(r) = &f.relative_path {
++            for parte in r.split('\\').filter(|s| !s.is_empty() && *s != "." && *s != "..") {
++                p.push(parte);
++            }
++        }
++        p.push(&f.name);
++        p
++    }
++
++    fn superiores(&self) -> Vec<PathBuf> {
++        self.archivos
++            .iter()
++            .filter(|f| f.relative_path.is_none())
++            .map(|f| self.ruta(f))
++            .collect()
++    }
++}
++
++// --- Hilo del portapapeles ----------------------------------------------------------------
++
++struct Worker<P> {
++    proxy: P,
++    ready: bool,
++    archivos_ok: bool,
++    last_count: isize,
++    pending_paste: bool,
++    /// Lista de archivos del Mac anunciada a Windows (índices = lindex).
++    locales: Vec<Local>,
++    bloqueos: HashMap<u32, Vec<Local>>,
++    descarga: Option<Descarga>,
++    proximo_stream: u32,
++    ultima_carpeta: Option<PathBuf>,
++}
++
++impl<P: ClipboardMessageProxy> Worker<P> {
++    fn advertise_local(&mut self) {
++        if self.archivos_ok {
++            let rutas = read_files();
++            if !rutas.is_empty() {
++                let lista = listar(&rutas);
++                if !lista.is_empty() {
++                    info!(elementos = lista.len(), "Archivos del Mac en el portapapeles");
++                    let (locales, descriptores): (Vec<_>, Vec<_>) = lista.into_iter().unzip();
++                    self.locales = locales;
++                    self.proxy.send_clipboard_message(ClipboardMessage::SendInitiateFileCopy(descriptores));
++                    return;
++                }
++            }
++        }
++        self.locales.clear();
++        let formats = if read_text().is_some_and(|t| !t.is_empty()) {
++            vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
++        } else {
++            Vec::new()
++        };
++        self.proxy.send_clipboard_message(ClipboardMessage::SendInitiateCopy(formats));
++    }
++
++    fn handle(&mut self, cmd: Cmd) {
++        match cmd {
++            Cmd::Ready => {
++                self.ready = true;
++                self.last_count = change_count();
++                self.advertise_local();
++            }
++            Cmd::Caps(archivos) => self.archivos_ok = archivos,
++            Cmd::RemoteCopy { text, files } => {
++                self.descarga = None;
++                if let (Some(fmt), true) = (files, self.archivos_ok) {
++                    self.proxy.send_clipboard_message(ClipboardMessage::SendInitiatePaste(fmt));
++                } else if text && !self.pending_paste {
++                    self.pending_paste = true;
++                    self.proxy
++                        .send_clipboard_message(ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_UNICODETEXT));
++                }
++            }
++            Cmd::RemoteData(data) => {
++                if !self.pending_paste {
++                    return;
++                }
++                self.pending_paste = false;
++                let Some(data) = data else { return };
++                match FormatDataResponse::new_data(data.as_slice()).to_unicode_string() {
++                    Ok(text) => {
++                        if write_text(&text) {
++                            // No reenviar al servidor lo que acaba de llegar de él.
++                            self.last_count = change_count();
++                        }
++                    }
++                    Err(error) => warn!(%error, "Could not decode the remote clipboard text"),
++                }
++            }
++            Cmd::RemoteFileList(archivos, clip) => self.empezar_descarga(archivos, clip),
++            Cmd::FileResponse { stream, data } => self.recibir(stream, data),
++            Cmd::FileRequest(req) => {
++                let lista = req.data_id.and_then(|id| self.bloqueos.get(&id)).unwrap_or(&self.locales);
++                let resp = servir(lista, &req);
++                self.proxy.send_clipboard_message(ClipboardMessage::SendFileContentsResponse(resp));
++            }
++            Cmd::Lock(id) => {
++                self.bloqueos.insert(id, self.locales.clone());
++            }
++            Cmd::Unlock(id) => {
++                self.bloqueos.remove(&id);
++            }
++            Cmd::RenderLocal(format) => {
++                let response = match (format, read_text()) {
++                    (ClipboardFormatId::CF_UNICODETEXT, Some(text)) if text.len() <= MAX_TEXT_BYTES => {
++                        let data = FormatDataResponse::new_unicode_string(&text).into_data().into_owned();
++                        FormatDataResponse::new_data(data).into_owned()
++                    }
++                    _ => FormatDataResponse::new_error(),
++                };
++                self.proxy.send_clipboard_message(ClipboardMessage::SendFormatData(response));
++            }
++            Cmd::Reset => {
++                self.ready = false;
++                self.pending_paste = false;
++                self.descarga = None;
++                self.bloqueos.clear();
++            }
++            Cmd::Shutdown => {}
++        }
++    }
++
++    fn empezar_descarga(&mut self, archivos: Vec<FileDescriptor>, clip: Option<u32>) {
++        if archivos.is_empty() {
++            return;
++        }
++        let total: u64 = archivos.iter().filter_map(|f| f.file_size).sum();
++        if total > MAX_DESCARGA {
++            warn!(total, "Archivos de Windows demasiado grandes para copiarlos al Mac");
++            notificar("Los archivos copiados en Windows son demasiado grandes (más de 2 GB) para pasarlos al Mac.");
++            return;
++        }
++        let marca = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
++        let carpeta = std::env::temp_dir().join("rdOO-portapapeles").join(marca.to_string());
++        if std::fs::create_dir_all(&carpeta).is_err() {
++            return;
++        }
++        if let Some(vieja) = self.ultima_carpeta.replace(carpeta.clone()) {
++            let _ = std::fs::remove_dir_all(vieja);
++        }
++        info!(archivos = archivos.len(), total, "Descargando archivos de Windows");
++        self.descarga = Some(Descarga {
++            carpeta,
++            archivos,
++            clip,
++            idx: 0,
++            pos: 0,
++            tam: None,
++            abierto: None,
++            stream: 0,
++            pidiendo_tam: false,
++            inicio: Instant::now(),
++        });
++        self.siguiente();
++    }
++
++    fn pedir(&mut self, flags: FileContentsFlags, position: u64, size: u32) {
++        self.proximo_stream = self.proximo_stream.wrapping_add(1).max(1);
++        let stream = self.proximo_stream;
++        let Some(d) = self.descarga.as_mut() else { return };
++        d.stream = stream;
++        let index = i32::try_from(d.idx).unwrap_or(i32::MAX);
++        self.proxy.send_clipboard_message(ClipboardMessage::SendFileContentsRequest(FileContentsRequest {
++            stream_id: stream,
++            index,
++            flags,
++            position,
++            requested_size: size,
++            data_id: d.clip,
++        }));
++    }
++
++    /// Avanza la descarga hasta el siguiente pedido a Windows, o la termina.
++    fn siguiente(&mut self) {
++        loop {
++            let Some(d) = self.descarga.as_mut() else { return };
++            if d.idx >= d.archivos.len() {
++                let d = self.descarga.take().expect("descarga");
++                let rutas = d.superiores();
++                if write_files(&rutas) {
++                    self.last_count = change_count();
++                    info!(archivos = rutas.len(), "Archivos de Windows listos para pegar en el Mac");
++                    if d.inicio.elapsed() > Duration::from_secs(2) {
++                        notificar("Los archivos copiados en Windows ya se pueden pegar en el Mac.");
++                    }
++                }
++                return;
++            }
++            let f = d.archivos[d.idx].clone();
++            let ruta = d.ruta(&f);
++            let es_dir = f.attributes.is_some_and(|a| a.contains(ClipboardFileAttributes::DIRECTORY));
++            if es_dir {
++                let _ = std::fs::create_dir_all(&ruta);
++                d.idx += 1;
++                continue;
++            }
++            if d.abierto.is_none() {
++                if let Some(p) = ruta.parent() {
++                    let _ = std::fs::create_dir_all(p);
++                }
++                match File::create(&ruta) {
++                    Ok(file) => d.abierto = Some(file),
++                    Err(e) => {
++                        warn!(error = %e, "No se pudo crear el archivo descargado");
++                        self.descarga = None;
++                        return;
++                    }
++                }
++                d.pos = 0;
++                d.tam = f.file_size;
++                if d.tam.is_none() {
++                    d.pidiendo_tam = true;
++                    self.pedir(FileContentsFlags::SIZE, 0, 8);
++                    return;
++                }
++            }
++            let tam = d.tam.unwrap_or(0);
++            if d.pos >= tam {
++                d.abierto = None;
++                d.idx += 1;
++                continue;
++            }
++            let pos = d.pos;
++            let pedir = u32::try_from((tam - pos).min(u64::from(CHUNK))).unwrap_or(CHUNK);
++            self.pedir(FileContentsFlags::RANGE, pos, pedir);
++            return;
++        }
++    }
++
++    fn recibir(&mut self, stream: u32, data: Option<Vec<u8>>) {
++        let Some(d) = self.descarga.as_mut() else { return };
++        if stream != d.stream {
++            return;
++        }
++        let Some(data) = data else {
++            warn!("Windows no envió el archivo; se cancela la copia");
++            self.descarga = None;
++            return;
++        };
++        if d.pidiendo_tam {
++            d.pidiendo_tam = false;
++            let tam = match data.len() {
++                n if n >= 8 => u64::from_le_bytes(data[..8].try_into().expect("8 bytes")),
++                4 => u64::from(u32::from_le_bytes(data[..4].try_into().expect("4 bytes"))),
++                _ => 0,
++            };
++            d.tam = Some(tam);
++        } else {
++            if data.is_empty() {
++                // Windows no tiene más datos: se da el archivo por terminado.
++                d.tam = Some(d.pos);
++            } else if let Some(f) = d.abierto.as_mut() {
++                if f.write_all(&data).is_err() {
++                    warn!("No se pudo escribir el archivo descargado");
++                    self.descarga = None;
++                    return;
++                }
++                d.pos += data.len() as u64;
++            }
++        }
++        self.siguiente();
++    }
++
++    fn poll(&mut self) {
++        if !self.ready {
++            return;
++        }
++        let count = change_count();
++        if count != self.last_count {
++            self.last_count = count;
++            self.advertise_local();
++        }
++    }
++}
++
++// --- API pública ------------------------------------------------------------------------
++
++pub struct MacClipboard {
++    commands: Sender<Cmd>,
++    thread: Option<JoinHandle<()>>,
++}
++
++impl core::fmt::Debug for MacClipboard {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        f.debug_struct("MacClipboard").finish_non_exhaustive()
++    }
++}
++
++impl MacClipboard {
++    pub fn new(proxy: impl ClipboardMessageProxy + 'static) -> std::io::Result<Self> {
++        let (commands, receiver) = mpsc::channel::<Cmd>();
++        let thread = std::thread::Builder::new().name("cliprdr-macos".to_owned()).spawn(move || {
++            let mut worker = Worker {
++                proxy,
++                ready: false,
++                archivos_ok: false,
++                last_count: change_count(),
++                pending_paste: false,
++                locales: Vec::new(),
++                bloqueos: HashMap::new(),
++                descarga: None,
++                proximo_stream: 0,
++                ultima_carpeta: None,
++            };
++            loop {
++                match receiver.recv_timeout(POLL) {
++                    Ok(Cmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
++                    Ok(cmd) => worker.handle(cmd),
++                    Err(RecvTimeoutError::Timeout) => {}
++                }
++                worker.poll();
++            }
++            debug!("macOS clipboard thread stopped");
++        })?;
++        Ok(Self { commands, thread: Some(thread) })
++    }
++
++    pub fn backend_factory(&self) -> Box<dyn CliprdrBackendFactory + Send> {
++        Box::new(Factory { commands: self.commands.clone() })
++    }
++}
++
++impl Drop for MacClipboard {
++    fn drop(&mut self) {
++        let _ = self.commands.send(Cmd::Shutdown);
++        if let Some(t) = self.thread.take() {
++            let _ = t.join();
++        }
++    }
++}
++
++struct Factory {
++    commands: Sender<Cmd>,
++}
++
++impl CliprdrBackendFactory for Factory {
++    fn build_cliprdr_backend(&self) -> Box<dyn CliprdrBackend> {
++        let _ = self.commands.send(Cmd::Reset);
++        Box::new(MacCliprdrBackend { commands: self.commands.clone() })
++    }
++}
++
++#[derive(Debug)]
++pub struct MacCliprdrBackend {
++    commands: Sender<Cmd>,
++}
++
++impl_as_any!(MacCliprdrBackend);
++
++impl MacCliprdrBackend {
++    fn send(&self, cmd: Cmd) {
++        if self.commands.send(cmd).is_err() {
++            warn!("The clipboard thread is gone; dropping a CLIPRDR event");
++        }
++    }
++}
++
++impl CliprdrBackend for MacCliprdrBackend {
++    fn temporary_directory(&self) -> &str {
++        ".cliprdr"
++    }
++
++    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
++        // Archivos: la lista solo lleva nombres relativos, nunca rutas del Mac.
++        ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
++            | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS
++            | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
++            | ClipboardGeneralCapabilityFlags::HUGE_FILE_SUPPORT_ENABLED
++    }
++
++    fn on_ready(&mut self) {}
++
++    fn on_request_format_list(&mut self) {
++        self.send(Cmd::Ready);
++    }
++
++    fn on_process_negotiated_capabilities(&mut self, capabilities: ClipboardGeneralCapabilityFlags) {
++        debug!(?capabilities, "CLIPRDR capabilities negotiated");
++        self.send(Cmd::Caps(capabilities.contains(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED)));
++    }
++
++    fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
++        let text = available_formats.iter().any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT);
++        let files = available_formats
++            .iter()
++            .find(|f| f.name().is_some_and(|n| n.value() == ClipboardFormatName::FILE_LIST.value()))
++            .map(|f| f.id());
++        self.send(Cmd::RemoteCopy { text, files });
++    }
++
++    fn on_format_data_request(&mut self, request: FormatDataRequest) {
++        self.send(Cmd::RenderLocal(request.format));
++    }
++
++    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
++        let data = (!response.is_error()).then(|| response.data().to_vec());
++        self.send(Cmd::RemoteData(data));
++    }
++
++    fn on_remote_file_list(&mut self, files: &[FileDescriptor], clip_data_id: Option<u32>) {
++        self.send(Cmd::RemoteFileList(files.to_vec(), clip_data_id));
++    }
++
++    fn on_file_contents_request(&mut self, request: FileContentsRequest) {
++        self.send(Cmd::FileRequest(request));
++    }
++
++    fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
++        let data = (!response.is_error()).then(|| response.data().to_vec());
++        self.send(Cmd::FileResponse { stream: response.stream_id(), data });
++    }
++
++    fn on_lock(&mut self, data_id: LockDataId) {
++        self.send(Cmd::Lock(data_id.0));
++    }
++
++    fn on_unlock(&mut self, data_id: LockDataId) {
++        self.send(Cmd::Unlock(data_id.0));
++    }
++}
 diff --git a/crates/ironrdp-viewer/src/main.rs b/crates/ironrdp-viewer/src/main.rs
 index 960735e..2d9c8e0 100644
 --- a/crates/ironrdp-viewer/src/main.rs
