@@ -32,7 +32,30 @@ use editor::Editor;
 use launcher::Launcher;
 use muda::accelerator::{Accelerator, Code, Modifiers};
 
-/// true cuando la lista de conexiones se ha leído bien al menos una vez.
+/// Reintentos de lectura de la lista (cada 3 s, hasta 5 min) mientras iCloud no la da.
+static REINTENTANDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn lanzar_reintentos(proxy: tao::event_loop::EventLoopProxy<UserEvent>, cfg: std::path::PathBuf) {
+    use std::sync::atomic::Ordering;
+    if REINTENTANDO.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_secs(3));
+            if CARGADO.load(Ordering::SeqCst) {
+                break;
+            }
+            config::ensure_exists(&cfg);
+            if proxy.send_event(UserEvent::Reload).is_err() {
+                break;
+            }
+        }
+        REINTENTANDO.store(false, Ordering::SeqCst);
+    });
+}
+
+/// true cuando la última lectura de la lista de conexiones fue bien.
 static CARGADO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -173,6 +196,7 @@ struct State {
     editor: Option<Editor>,
     launcher: Option<Launcher>,
     update: update::Update,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 }
 
 impl State {
@@ -180,9 +204,24 @@ impl State {
         let (file, mut err) = match config::load(path) {
             Ok(f) => {
                 CARGADO.store(true, std::sync::atomic::Ordering::SeqCst);
+                config::guardar_copia_local(path);
                 (f, None)
             }
-            Err(e) => (config::File::default(), Some(e)),
+            Err(e) => {
+                // iCloud Drive puede tener el archivo solo en la nube («Optimizar
+                // almacenamiento») y no poder bajarlo al encender o despertar el Mac.
+                // Se usa la última lista buena (en memoria o la copia local) y se
+                // reintenta, en vez de dejar la lista vacía.
+                CARGADO.store(false, std::sync::atomic::Ordering::SeqCst);
+                lanzar_reintentos(self.proxy.clone(), path.to_path_buf());
+                if !self.file.hosts.is_empty() {
+                    return;
+                }
+                match config::load_copia_local() {
+                    Some(f) => (f, None),
+                    None => (config::File::default(), Some(e)),
+                }
+            }
         };
         self.hosts = Vec::new();
         for h in &file.hosts {
@@ -252,26 +291,11 @@ fn main() {
         let _ = w.watch(dir, RecursiveMode::NonRecursive);
     }
 
-    // Al encender el Mac, rdOO puede abrirse antes de que iCloud Drive tenga la lista
-    // de conexiones: se reintenta cada 3 s durante 5 minutos hasta leerla bien.
-    let proxy_r = event_loop.create_proxy();
-    let cfg_r = cfg_path.clone();
-    std::thread::spawn(move || {
-        for _ in 0..100 {
-            std::thread::sleep(Duration::from_secs(3));
-            if CARGADO.load(std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            config::ensure_exists(&cfg_r);
-            if proxy_r.send_event(UserEvent::Reload).is_err() {
-                return;
-            }
-        }
-    });
 
     let ipc_proxy = event_loop.create_proxy();
+    let proxy_reintentos = event_loop.create_proxy();
     let update = update::Update::new(ipc_proxy.clone());
-    let mut st = State { file: config::File::default(), hosts: Vec::new(), tray: None, dock_menu: None, app_menu: None, editor: None, launcher: None, update };
+    let mut st = State { file: config::File::default(), hosts: Vec::new(), tray: None, dock_menu: None, app_menu: None, editor: None, launcher: None, update, proxy: proxy_reintentos };
 
     event_loop.run(move |event, target, control_flow| {
         if st.update.is_downloading() {

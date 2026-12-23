@@ -218,6 +218,28 @@ pub fn ensure_exists(path: &Path) {
     }
 }
 
+/// Copia local (fuera de iCloud) de la última lista leída bien.
+fn copia_local() -> PathBuf {
+    home().join("Library/Application Support/rdOO/hosts.toml")
+}
+
+pub fn guardar_copia_local(path: &Path) {
+    let destino = copia_local();
+    let Ok(nuevo) = std::fs::read(path) else { return };
+    if std::fs::read(&destino).ok().as_deref() == Some(nuevo.as_slice()) {
+        return;
+    }
+    if let Some(d) = destino.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(&destino, nuevo);
+}
+
+pub fn load_copia_local() -> Option<File> {
+    let text = std::fs::read_to_string(copia_local()).ok()?;
+    toml::from_str(&text).ok()
+}
+
 pub fn load(path: &Path) -> Result<File, String> {
     if pendiente_icloud(path) {
         return Err("iCloud Drive está descargando la lista de conexiones…".into());
