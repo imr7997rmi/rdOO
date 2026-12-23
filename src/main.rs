@@ -32,6 +32,9 @@ use editor::Editor;
 use launcher::Launcher;
 use muda::accelerator::{Accelerator, Code, Modifiers};
 
+/// true cuando la lista de conexiones se ha leído bien al menos una vez.
+static CARGADO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug)]
@@ -175,7 +178,10 @@ struct State {
 impl State {
     fn reload(&mut self, path: &Path) {
         let (file, mut err) = match config::load(path) {
-            Ok(f) => (f, None),
+            Ok(f) => {
+                CARGADO.store(true, std::sync::atomic::Ordering::SeqCst);
+                (f, None)
+            }
             Err(e) => (config::File::default(), Some(e)),
         };
         self.hosts = Vec::new();
@@ -245,6 +251,23 @@ fn main() {
     if let (Some(w), Some(dir)) = (watcher.as_mut(), cfg_path.parent()) {
         let _ = w.watch(dir, RecursiveMode::NonRecursive);
     }
+
+    // Al encender el Mac, rdOO puede abrirse antes de que iCloud Drive tenga la lista
+    // de conexiones: se reintenta cada 3 s durante 5 minutos hasta leerla bien.
+    let proxy_r = event_loop.create_proxy();
+    let cfg_r = cfg_path.clone();
+    std::thread::spawn(move || {
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_secs(3));
+            if CARGADO.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            config::ensure_exists(&cfg_r);
+            if proxy_r.send_event(UserEvent::Reload).is_err() {
+                return;
+            }
+        }
+    });
 
     let ipc_proxy = event_loop.create_proxy();
     let update = update::Update::new(ipc_proxy.clone());

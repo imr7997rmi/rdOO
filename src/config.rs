@@ -175,7 +175,32 @@ user = "usuario"               # o bien: login = "Admin oficina"
 # args = ["--audio-latency", "200"]
 "#;
 
+/// Marcador que deja iCloud Drive cuando el archivo está solo en la nube
+/// (p. ej. al encender el Mac, antes de que iCloud termine de sincronizar).
+fn marcador_icloud(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_string_lossy();
+    Some(path.with_file_name(format!(".{name}.icloud")))
+}
+
+/// Pide a iCloud Drive que descargue el archivo si solo está en la nube.
+/// Devuelve true si el archivo todavía no está en el Mac.
+fn pendiente_icloud(path: &Path) -> bool {
+    if path.exists() {
+        return false;
+    }
+    let Some(m) = marcador_icloud(path) else { return false };
+    if !m.exists() {
+        return false;
+    }
+    let _ = std::process::Command::new("/usr/bin/brctl").arg("download").arg(path).spawn();
+    true
+}
+
 pub fn ensure_exists(path: &Path) {
+    // Si iCloud aún no ha bajado el archivo, no crear uno de ejemplo encima.
+    if pendiente_icloud(path) {
+        return;
+    }
     // Migración desde el nombre anterior (rdAPP): mover la carpeta si la nueva no existe.
     if !path.exists()
         && let Some(dir) = path.parent()
@@ -194,6 +219,9 @@ pub fn ensure_exists(path: &Path) {
 }
 
 pub fn load(path: &Path) -> Result<File, String> {
+    if pendiente_icloud(path) {
+        return Err("iCloud Drive está descargando la lista de conexiones…".into());
+    }
     let text = std::fs::read_to_string(path).map_err(|e| format!("No se puede leer hosts.toml: {e}"))?;
     toml::from_str(&text).map_err(|e| format!("Error en hosts.toml: {}", e.message()))
 }
